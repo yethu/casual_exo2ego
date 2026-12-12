@@ -11,7 +11,7 @@ import sys
 import time
 import traceback
 
-from .common import RENDER_VIDEOS, REUSE_CLI_RESULTS, ROOT, read, write, sha, digest, resolve, code_identity, matches_identity, video_output_directory
+from .common import RENDER_VIDEOS, REUSE_CLI_RESULTS, ROOT, read, write, sha, digest, resolve, code_identity, matches_identity, video_output_directory, elapsed, progress, run_logged, qwen_checkpoint
 
 from .offload import add_cpu_offload_argument, cpu_offload_args, resolve_cpu_offload
 from .resolution import output_dimensions
@@ -124,26 +124,33 @@ def prepared_video(video, data_root=None, *, output_root=None, track=1, start=0,
         dependencies={'source.mp4':input_sha}
         dependencies.update(config.get('tracking_cache',{}))
         implementation=code_identity()
-        for stage in STAGES[:STAGES.index(until)+1]:
+        planned=STAGES[:STAGES.index(until)+1]
+        progress(f'{name}: preparing frames {start}-{start+frames-1} of {info["frames"]}, person {track}, '
+                 f'{len(planned)} stages ({", ".join(planned)}), working folder {folder}')
+        prepared_began=time.monotonic()
+        for number,stage in enumerate(planned,1):
             receipt=folder/'stages'/f'{stage}.json'
             stage_key = dict(config=config, stage=stage, dependencies=dependencies, implementation=implementation)
             if stage == 'qwen' and cpu_offload:
                 stage_key['cpu_offload'] = True
+            if stage == 'qwen' and (quantization := qwen_checkpoint()[1]) != 'none':
+                # Different encoder weights give different caches; bf16 keeps its original key.
+                stage_key['qwen_quantization'] = quantization
             identity = digest(stage_key)
             old=read(receipt) if reuse and receipt.exists() else None
             if old and matches_identity(old, identity) and all(resolve(folder,p).is_file() and sha(resolve(folder,p))==h for p,h in old['outputs'].items()):
-                print(f'{name}: reuse {stage}',flush=True)
+                progress(f'{name}: [{number}/{len(planned)}] {stage}: reusing earlier result')
             else:
                 receipt.unlink(missing_ok=True)
                 log=folder/'logs'/f'{stage}.log';log.parent.mkdir(exist_ok=True)
-                print(f'{name}: {stage} (log: {log})',flush=True)
+                progress(f'{name}: [{number}/{len(planned)}] {stage}: started (log: {log})')
                 began=time.monotonic()
                 command = [sys.executable, '-B', '-m', 'casual_exo2ego.stages', stage, str(folder)]
                 if stage == 'qwen':
                     command.extend(cpu_offload_args(cpu_offload))
-                with log.open('w') as stream:
-                    result=subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,env=worker_env)
-                if result.returncode:
+                returncode=run_logged(command,log,prefix=f'  [{name}:{stage}]',env=worker_env)
+                if returncode:
+                    progress(f'{name}: [{number}/{len(planned)}] {stage}: FAILED after {elapsed(time.monotonic()-began)} (exit code {returncode})')
                     if failure_log is not None:
                         shutil.copyfile(log, failure_log)
                         raise RuntimeError(f'{stage} failed')
@@ -153,6 +160,7 @@ def prepared_video(video, data_root=None, *, output_root=None, track=1, start=0,
                 old=dict(identity=identity,outputs={p:sha(resolve(folder,p)) for p in outputs},seconds=time.monotonic()-began)
                 write(receipt,old)
                 (folder/'stages'/f'{stage}.outputs.json').unlink()
+                progress(f'{name}: [{number}/{len(planned)}] {stage}: done in {elapsed(old["seconds"])}')
             if stage == 'body' and output_root is not None:
                 output = video_output_directory(output_root, name)
                 save_body_preview(folder / 'body' / name, output)
@@ -160,6 +168,7 @@ def prepared_video(video, data_root=None, *, output_root=None, track=1, start=0,
                     print(f"Person-ID preview: {output / 'overlay.jpg'}", flush=True)
             dependencies.update(old['outputs'])
         manifest=folder/'manifest.json'
+        progress(f'{name}: preparation finished in {elapsed(time.monotonic()-prepared_began)}')
         if until=='validate': print(f'Prepared {manifest}',flush=True)
         yield manifest
 
@@ -300,7 +309,9 @@ def main(argv=None):
                           start=a.start_frame, frames=a.frames, until=a.until, cpu_offload=a.cpu_offload,
                           generate=a.command == 'run' and a.until == 'validate')
     elif a.command == 'demo':
-        for example in read(ROOT/'examples/manifest.json')['examples']:
+        examples=read(ROOT/'examples/manifest.json')['examples']
+        for number,example in enumerate(examples,1):
+            progress(f'Example {number}/{len(examples)}: {example["video"]}')
             process_cli_video(ROOT/'examples'/example['video'], a.data_root, a.output_root,
                               track=example['track'], start=example['start_frame'], frames=example['frames'],
                               cpu_offload=a.cpu_offload, generate=not a.prepare_only)
@@ -325,6 +336,15 @@ def infer(manifest,output,steps=50,seed=42,replay=False,*,cpu_offload=None,video
     command.extend(cpu_offload_args(cpu_offload))
     if video_only:command.append('--video-only')
     if replay:command.append('--reference-replay')
-    subprocess.run(command,check=True,stderr=stderr,env=worker_env)
+    progress(f'Generation: started ({steps} denoising steps, seed {seed})')
+    began=time.monotonic()
+    env=dict(os.environ if worker_env is None else worker_env,PYTHONUNBUFFERED='1')
+    try:
+        subprocess.run(command,check=True,stderr=stderr,env=env)
+    except subprocess.CalledProcessError:
+        progress(f'Generation: FAILED after {elapsed(time.monotonic()-began)}'
+                 +(f' (details: {stderr.name})' if stderr is not None else ''))
+        raise
+    progress(f'Generation: done in {elapsed(time.monotonic()-began)}')
 
 if __name__=='__main__':main()

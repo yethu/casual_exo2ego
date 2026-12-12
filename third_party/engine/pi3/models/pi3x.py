@@ -577,7 +577,9 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
             pos = torch.cat([pos_special, pos_patch], dim=1)
 
         if self.use_multimodal:
-            if use_pose_mask.sum() == B * N:
+            # No frame has a pose: pose injection below is skipped (it needs sum > 0), so the
+            # dense (N*P)^2 mask would be built and never read -- 15 GiB for 98 frames at 672x378.
+            if use_pose_mask.sum() == B * N or use_pose_mask.sum() == 0:
                 pose_inject_mask = None
             else:
                 view_interaction_mask = use_pose_mask.unsqueeze(

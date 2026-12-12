@@ -1,6 +1,8 @@
 """Owned subprocesses: bounded warm SAM3 lifetime and complete GPU cleanup."""
 import atexit
 import os
+import re
+import sys
 from pathlib import Path
 import signal
 import subprocess
@@ -9,6 +11,8 @@ import time
 
 
 IDLE_SECONDS = 600
+REDRAW_SECONDS = 5  # Echo carriage-return progress bars (tqdm) at most this often.
+_LINE_END = re.compile(rb'[\r\n]')
 
 
 def guard_parent():
@@ -36,23 +40,56 @@ class Worker:
     def __init__(self, command, folder, *, cwd, env):
         self.folder = Path(folder)
         self.log_path = self.folder / 'worker.log'
-        self.log = self.log_path.open('w')
+        self.log = self.log_path.open('wb')
         self.done = threading.Event()
         self.cancelled = False
+        action = command[3] if len(command) > 3 else 'worker'
+        self.prefix = f'[{action} {self.folder.name[:8]}]'
         try:
             self.process = subprocess.Popen(command, cwd=cwd,
-                env=dict(env, CASUAL_DEMO_PARENT_PID=str(os.getpid())),
-                stdin=subprocess.PIPE, stdout=self.log, stderr=subprocess.STDOUT,
+                env=dict(env, CASUAL_DEMO_PARENT_PID=str(os.getpid()), PYTHONUNBUFFERED='1'),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 start_new_session=True)
         except BaseException:
             self.log.close()
             raise
+        self._echo(b'started (log: ' + str(self.log_path).encode() + b')')
+        self.pump = threading.Thread(target=self._pump, daemon=True)
+        self.pump.start()
         self.reaper = threading.Thread(target=self._reap, daemon=True)
         self.reaper.start()
 
+    def _echo(self, line):
+        print(f'{time.strftime("%H:%M:%S")} {self.prefix} {line.decode(errors="replace").rstrip()}',
+              file=sys.stderr, flush=True)
+
+    def _pump(self):
+        # Keep the full log for diagnostics and show progress on the server console.
+        pending, last_redraw = b'', 0.0
+        while chunk := os.read(self.process.stdout.fileno(), 65536):
+            self.log.write(chunk)
+            self.log.flush()
+            pending += chunk
+            while (match := _LINE_END.search(pending)):
+                line, end = pending[:match.start()], pending[match.start():match.end()]
+                pending = pending[match.end():]
+                if not line.strip():
+                    continue
+                if end == b'\r':
+                    if time.monotonic() - last_redraw < REDRAW_SECONDS:
+                        continue
+                    last_redraw = time.monotonic()
+                self._echo(line)
+        if pending.strip():
+            self._echo(pending)
+
     def _reap(self):
         self.process.wait()
+        # Grandchildren may hold the pipe briefly; the process group is gone after a kill.
+        self.pump.join()
+        self.process.stdout.close()
         self.log.close()
+        self._echo(f'exited with code {self.process.returncode}'.encode())
         self.done.set()
 
     def wait_ready(self, timeout=3600):

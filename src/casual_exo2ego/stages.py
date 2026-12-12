@@ -6,7 +6,7 @@ import json
 import shutil
 from contextlib import ExitStack
 
-from .common import ROOT, ENGINE, WEIGHTS, read, write, sha, resolve, model, source_playback_timing
+from .common import ROOT, ENGINE, WEIGHTS, read, write, sha, resolve, model, source_playback_timing, progress, step, qwen_checkpoint
 
 from .offload import add_cpu_offload_argument, resolve_cpu_offload
 from .resolution import output_dimensions
@@ -35,7 +35,8 @@ def body(folder):
     c=read(folder/'sample.json');args=run.parse_args([])
     args.sam_checkpoint_root=WEIGHTS/'body';args.body_model_root=WEIGHTS/'body-models'
     output=folder/'body'/c['name'];output.mkdir(parents=True,exist_ok=True)
-    resources=inference.Resources('cuda:0');resources.initialize()
+    with step('Body: loading SAM-Body4D models'):
+        resources=inference.Resources('cuda:0');resources.initialize()
     info=dict(c['source'],num_frames=c['source']['frames'])
     tracking=None
     if 'tracking_cache' in c:
@@ -44,9 +45,12 @@ def body(folder):
         print('Using saved SAM3 masks; body reconstruction does not load SAM3',flush=True)
     # Tracking receipts describe the original file. Geometry uses the working timeline.
     info['fps'] = c['fps']
-    inference.infer(args,folder/'source.mp4',output,resources,info,tracking=tracking)
-    inference.render(args,folder/'source.mp4',output)
-    checks=inference.verify(args,output,info)
+    with step(f"Body: tracking and reconstructing people over {c['source']['frames']} frames"):
+        inference.infer(args,folder/'source.mp4',output,resources,info,tracking=tracking)
+    with step('Body: rendering overlay preview'):
+        inference.render(args,folder/'source.mp4',output)
+    with step('Body: verifying outputs'):
+        checks=inference.verify(args,output,info)
     write(output/'complete.json',dict(source=str(folder/'source.mp4'),signature=c['source_sha256'],**checks))
     return saved(folder,[output/n for n in ('body.npz','camera.npz','masks.npz','people.json','overlay.mp4','overlay.jpg','complete.json')])
 
@@ -56,10 +60,14 @@ def scene(folder):
     args=SimpleNamespace(checkpoint=WEIGHTS/'pi3x',device='cuda:0',pixel_limit=255000,head_chunk_size=8,
                          confidence_threshold=.1,max_cloud_points=500000)
     info=dict(c['source'],num_frames=c['source']['frames'],fps=c['fps'])
-    resources=inference.Resources(args)
-    inference.infer(args,folder/'source.mp4',output,resources,info)
-    inference.export(args,folder/'source.mp4',output)
-    checks=inference.verify(output,info)
+    with step('Scene: loading Pi3X'):
+        resources=inference.Resources(args)
+    with step(f"Scene: estimating geometry over {c['source']['frames']} frames"):
+        inference.infer(args,folder/'source.mp4',output,resources,info)
+    with step('Scene: exporting point cloud and depth preview'):
+        inference.export(args,folder/'source.mp4',output)
+    with step('Scene: verifying outputs'):
+        checks=inference.verify(output,info)
     write(output/'complete.json',dict(source=str(folder/'source.mp4'),signature=c['source_sha256'],**checks))
     return saved(folder,[output/n for n in ('points.npy','depth.npy','confidence.npy','cameras.npz','scene.ply','depth_preview.jpg','complete.json')])
 
@@ -72,12 +80,15 @@ def camera(folder):
     c=read(folder/'sample.json');output=folder/'camera';output.mkdir(exist_ok=True)
     args=run.parse_args(['--no-preview']);args.body_root=folder/'body';args.pi3x_root=folder/'scene'
     args.body_model=WEIGHTS/'body-models/smplx/SMPLX_NEUTRAL.npz'
-    head=HeadModel(args.body_model)
-    data=run.load_inputs(args,c['name'],head)
+    with step('Camera: loading body and scene results'):
+        head=HeadModel(args.body_model)
+        data=run.load_inputs(args,c['name'],head)
     # Fit all tracks in their original order: RANSAC seeds depend on this order.
-    all_tracks=run.fit_tracks(args,data,run.collect_samples(args,data,head))
-    run.verify(all_tracks)
+    with step('Camera: fitting head cameras for all people'):
+        all_tracks=run.fit_tracks(args,data,run.collect_samples(args,data,head))
+        run.verify(all_tracks)
     ids=list(all_tracks['track_ids'])
+    progress(f"Camera: people found {ids}; using person {c['track']}")
     if c['track'] not in ids:
         raise ValueError(f"Person ID {c['track']} is unavailable. Available person IDs: {ids}")
     index=ids.index(c['track'])
@@ -95,6 +106,7 @@ def camera(folder):
         for previous in output.glob(f'track_[123]_{mode}_head_scale_candidates.npz'):
             previous.unlink()
     if (~baseline['valid']).any():
+        progress(f"Camera: {int((~baseline['valid']).sum())} frames lack head support; fitting torso/body fallback")
         samples=trial.collect_body_samples(args,data,head)
         for mode in ('torso','body'):
             fits=trial.fit_body_sequence(args,samples[0],mode,baseline['scale'][0])
@@ -109,6 +121,8 @@ def camera(folder):
     else:
         combined=dict(baseline,body_supported=np.zeros_like(baseline['valid']),
             fallback_region=np.full(baseline['valid'].shape,'none',dtype='U16'))
+    progress(f"Camera: {int(combined['valid'].sum())}/{c['source']['frames']} valid frames, "
+             f"{int(combined['reliable'].sum())} reliable, {int(combined['body_supported'].sum())} from fallback")
     np.savez_compressed(output/'ego_cameras.npz',**combined)
     write(output/'alignment.json',dict(track=c['track'],scale=float(combined['scale'][0]),
         reliable_frames=int(combined['reliable'].sum()),fallback_frames=int(combined['body_supported'].sum()),
@@ -143,6 +157,7 @@ def render(folder):
     hw = (height, width)
     support = np.ones(hw, bool)
     K=ego_intrinsics((width, height),c.get('ego_fov_degrees',100))
+    progress(f'Render: loading renderers for {n} frames at {width}x{height}')
     resources=Resources('cuda:0');resources.body4d_hands=True
     args=resources.body_args();assert args.no_hands is False
     assets=resources.body4d_assets()
@@ -174,7 +189,8 @@ def render(folder):
                 projection,mask,_,_=render_frame(points[i],rgb[i],depth[i],pc['intrinsics'][i],pc['c2w'][i],poses[i],K,hw,base,(owner==person)&(region==1),scale,target_support=support,radius_source_px=1.5,dist_thresh_px=5.,exclusion_radius=10.,neighbor_filter=True,background=magenta)
                 masks[j,0]=np.packbits(mask,axis=-1,bitorder='little');counts[j,0]=mask.sum()
             for r,frame in [('prior',projection),('body4d',body_image),('lattice',grid)]:writers[r](frame)
-            if j%10==0:print(f'Rendered {j+1}/{n}',flush=True)
+            if j%10==0 or j==n-1:progress(f'Render: frame {j+1}/{n}')
+    progress('Render: writing exo window, camera files and frustum video')
     write_exo_window(folder/'source.mp4', output/'exo.mp4', start, n, fps)
     common=dict(frame_indices=np.arange(start,start+n),output_frame_indices=np.arange(n),
                 timestamps=np.arange(n)/fps,source_timestamps=np.arange(start,start+n)/fps,fps=fps)
@@ -204,10 +220,12 @@ def vae(folder):
     from safetensors.torch import save_file
     from musubi_tuner.minimax_h3.component_loader import load_video_vae_encoder
     c=read(folder/'sample.json');output=folder/'cache';output.mkdir(exist_ok=True)
-    encoder=load_video_vae_encoder(model('vae'),'cuda:0').eval().requires_grad_(False)
+    with step('VAE: loading encoder'):
+        encoder=load_video_vae_encoder(model('vae'),'cuda:0').eval().requires_grad_(False)
     sizes=conditioning_sizes(c)
     files=[]
-    for role,size in sizes.items():
+    for number,(role,size) in enumerate(sizes.items(),1):
+        progress(f'VAE: encoding {role} ({number}/{len(sizes)}) at {size[0]}x{size[1]}')
         frames=decode_video(folder/'renders'/(role+'.mp4'),size,role=='prior')
         assert len(frames)==c['frames']
         pixels=torch.from_numpy(frames).permute(3,0,1,2)[None].to('cuda',torch.float32)/255
@@ -232,13 +250,15 @@ def qwen(folder, *, cpu_offload=None):
     if resolve_cpu_offload(cpu_offload, preset):
         streaming = dict(blocks_to_stream=28, stream_ring_size=2)
         print('Qwen CPU offload enabled (28 blocks)', flush=True)
-    proc,net=load_text_conditioner(model('qwen'),assets,device='cuda:0',dtype=torch.bfloat16,quantization='none',**streaming)
+    checkpoint,quantization=qwen_checkpoint()
+    with step(f'Qwen: loading text/vision encoder {checkpoint.name} (quantization: {quantization})'):
+        proc,net=load_text_conditioner(checkpoint,assets,device='cuda:0',dtype=torch.bfloat16,quantization=quantization,**streaming)
     encoder=MiniMaxH3ConditioningEncoder(proc,net,torch.bfloat16,'ref2va',text_visual_max_pixels=0)
     w,h=c['source']['width'],c['source']['height'];size=tuple(max(32,round(d*512/min(w,h)/32)*32) for d in (w,h))
     pixels=decode_video(folder/'renders/exo.mp4',size)
     ref=H3PreparedReference(kind=H3ReferenceKind.VIDEO,frames=pixels,sample_fps=c['fps'])
     job=encoder._build_presentation(preset['prompt'],references=(ref,))
-    with torch.inference_mode():hidden=encoder._run_presentation_jobs([job])[0]
+    with step(f'Qwen: encoding prompt and {len(pixels)}-frame exo reference'),torch.inference_mode():hidden=encoder._run_presentation_jobs([job])[0]
     if not torch.isfinite(hidden).all():raise ValueError('Nonfinite Qwen output')
     path=folder/'cache/qwen.safetensors'
     save_file({'varlen_mmh3_hidden_states_bfloat16':hidden.cpu().to(torch.bfloat16).contiguous(),

@@ -2,13 +2,23 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
+import threading
+import time
+from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "third_party/engine"
 WEIGHTS = ROOT / "weights"
 RENDER_VIDEOS = ('prior.mp4', 'lattice.mp4', 'body4d.mp4', 'camera_frustum.mp4')
 REUSE_CLI_RESULTS = False
+
+# Fewer fragmentation OOMs when block swapping churns allocations. Read by
+# PyTorch at the first CUDA allocation, and inherited by every stage process.
+if 'PYTORCH_ALLOC_CONF' not in os.environ and 'PYTORCH_CUDA_ALLOC_CONF' not in os.environ:
+    os.environ['PYTORCH_ALLOC_CONF'] = 'expandable_segments:True'
 
 def bootstrap():
     paths = [ROOT/'src', ENGINE, ROOT/'third_party/h3/src',
@@ -85,9 +95,151 @@ def model(name):
              'qwen':'qwen3vl_32b_minimax_h3_bf16.safetensors'}
     return WEIGHTS/'h3'/names[name]
 
+# Qwen3-VL encoder files, in order of preference. bf16 is the configuration the
+# authors tested; the Comfy-Org NVFP4/AWQ file is about a quarter of the size.
+QWEN_CHECKPOINTS = (('qwen3vl_32b_minimax_h3_bf16.safetensors', 'none'),
+                    ('qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', 'nvfp4_awq'))
+
+def qwen_checkpoint():
+    """Return (path, quantization) for the Qwen3-VL encoder present under weights/h3."""
+    for name, quantization in QWEN_CHECKPOINTS:
+        path = WEIGHTS / 'h3' / name
+        if path.is_file():
+            return path, quantization
+    names = ' or '.join(name for name, _ in QWEN_CHECKPOINTS)
+    raise FileNotFoundError(f'No Qwen3-VL encoder found: put {names} in {WEIGHTS / "h3"}')
+
+# H3 ref2va transformer files, in order of preference. bf16 is the configuration
+# the authors tested; the INT8 ConvRot file is the pre-quantized Comfy-Org variant.
+H3_CHECKPOINTS = (('minimax_h3_ref2va_pruned_bf16.safetensors', False),
+                  ('minimax_h3_ref2va_pruned_int8_convrot.safetensors', True))
+
+def h3_checkpoint():
+    """Return (path, int8_convrot) for the H3 transformer present under weights/h3."""
+    for name, int8_convrot in H3_CHECKPOINTS:
+        path = WEIGHTS / 'h3' / name
+        if path.is_file():
+            return path, int8_convrot
+    names = ' or '.join(name for name, _ in H3_CHECKPOINTS)
+    raise FileNotFoundError(f'No H3 transformer found: put {names} in {WEIGHTS / "h3"}')
+
+_BLOCK_KEY = re.compile(r'(?:^|\.)blocks\.(\d+)\.')
+
+def h3_block_sizes(path):
+    """Bytes per transformer block and outside the blocks, read from the safetensors header."""
+    with open(path, 'rb') as f:
+        header = json.loads(f.read(int.from_bytes(f.read(8), 'little')))
+    blocks, other = {}, 0
+    for key, value in header.items():
+        if key == '__metadata__':
+            continue
+        size = value['data_offsets'][1] - value['data_offsets'][0]
+        match = None if 'token_refiner' in key else _BLOCK_KEY.search(key)
+        if match:
+            blocks[int(match.group(1))] = blocks.get(int(match.group(1)), 0) + size
+        else:
+            other += size
+    if not blocks:
+        raise ValueError(f'No transformer blocks found in {path}')
+    return max(blocks.values()), other, len(blocks)
+
+def plan_block_swap(total_vram, block_bytes, other_bytes, num_blocks, extra_bytes, reserve_bytes):
+    """Blocks to stream from RAM so resident weights + extras + reserve fit in VRAM."""
+    budget = total_vram - other_bytes - extra_bytes - reserve_bytes
+    resident = max(0, budget // block_bytes)
+    # The whole-block ring keeps at least two blocks resident.
+    return int(min(num_blocks - 2, max(1, num_blocks - resident)))
+
 def code_identity():
     # Paths are relative so moving a complete project does not invalidate its data.
     paths = sorted((ROOT/'src').rglob('*.py')) + sorted((ROOT/'third_party').rglob('*.py'))
     return digest({str(p.relative_to(ROOT)):sha(p) for p in paths})
 
 bootstrap()
+
+
+# --- Progress reporting -------------------------------------------------------
+
+def elapsed(seconds):
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f'{hours}h{minutes:02d}m{seconds:02d}s'
+    return f'{minutes}m{seconds:02d}s' if minutes else f'{seconds}s'
+
+def progress(message):
+    """Timestamped, unbuffered status line."""
+    print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
+
+@contextmanager
+def step(message):
+    """Print when a step starts and how long it took (or that it failed)."""
+    began = time.monotonic()
+    progress(f'{message} ...')
+    try:
+        yield
+    except BaseException:
+        progress(f'{message}: FAILED after {elapsed(time.monotonic() - began)}')
+        raise
+    progress(f'{message}: done in {elapsed(time.monotonic() - began)}')
+
+_LINE_END = re.compile(rb'[\r\n]')
+
+def run_logged(command, log_path, *, prefix, env=None, heartbeat=30, redraw_every=5):
+    """Run a command, writing its full output to log_path and echoing it live.
+
+    Lines are echoed with a prefix. Carriage-return redraws (tqdm bars) are
+    shown at most every redraw_every seconds. When the child is silent for
+    heartbeat seconds, a "still running" line is printed so a long model load
+    does not look like a hang. Returns the exit code.
+    """
+    env = dict(os.environ if env is None else env, PYTHONUNBUFFERED='1')
+    began = time.monotonic()
+    last_output = [began]
+    with open(log_path, 'wb') as log:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+
+        def pump():
+            pending = b''
+            last_redraw = 0.0
+            while chunk := os.read(process.stdout.fileno(), 65536):
+                log.write(chunk)
+                log.flush()
+                last_output[0] = time.monotonic()
+                pending += chunk
+                while (match := _LINE_END.search(pending)):
+                    line, end = pending[:match.start()], pending[match.start():match.end()]
+                    pending = pending[match.end():]
+                    if not line.strip():
+                        continue
+                    if end == b'\r':
+                        now = time.monotonic()
+                        if now - last_redraw < redraw_every:
+                            continue
+                        last_redraw = now
+                    print(f'{prefix} {line.decode(errors="replace").rstrip()}', flush=True)
+            if pending.strip():
+                print(f'{prefix} {pending.decode(errors="replace").rstrip()}', flush=True)
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            while True:
+                try:
+                    return_code = process.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    quiet = time.monotonic() - last_output[0]
+                    if quiet >= heartbeat:
+                        progress(f'{prefix} still running: {elapsed(time.monotonic() - began)} elapsed, '
+                                 f'no output for {elapsed(quiet)} (log: {log_path})')
+                        last_output[0] = time.monotonic()
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        finally:
+            reader.join()
+            process.stdout.close()
+    return return_code

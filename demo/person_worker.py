@@ -138,9 +138,12 @@ def verify_person(expected, actual, track):
 
 
 def detect(folder):
+    from casual_exo2ego.common import progress, step
     source = folder / 'clip.mp4'
-    video = prepare_video(source)
+    with step('Detect: checking and normalizing the uploaded video'):
+        video = prepare_video(source)
     info = video['source']
+    progress(f"Detect: video is {info['width']}x{info['height']}, {info['frames']} frames")
 
     import cv2
     import torch
@@ -154,15 +157,18 @@ def detect(folder):
     args = run.parse_args([])
     cfg = OmegaConf.load(ENGINE / 'sam_body4d/configs/body4d.yaml')
     cfg.paths.ckpt_root = str(WEIGHTS / 'body')
-    resources = inference.Resources('cuda:0')
-    resources.initialize()
-    model, _ = resources.sam3(cfg)
+    with step('Detect: loading SAM3'):
+        resources = inference.Resources('cuda:0')
+        resources.initialize()
+        model, _ = resources.sam3(cfg)
     processor = Sam3Processor(model.detector, confidence_threshold=args.person_score, device=args.device)
     h, w = inference.resized_hw(info['height'], info['width'], args.input_long_side)
     capture = cv2.VideoCapture(str(source))
     try:
         with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16):
             for index in range(info['frames']):
+                if index % 10 == 0:
+                    progress(f"Detect: searching for people, frame {index + 1}/{info['frames']}")
                 ok, bgr = capture.read()
                 if not ok:
                     raise InputError('The video could not be decoded completely.')
@@ -173,6 +179,7 @@ def detect(folder):
                                         detection['scores'].float().cpu().numpy(),
                                         (h, w), args.min_person_area, args.person_score, args.max_people)
                 if people:
+                    progress(f'Detect: found {len(people)} people on frame {index + 1}')
                     frame.save(folder / 'frame.png')
                     write(folder / 'selection.json', dict(**video,
                           seed_frame=index, tracking_image_hw=[h, w], people=people))
@@ -195,11 +202,15 @@ def track_upload(folder, resources=None):
     info = dict(selection['source'], num_frames=selection['source']['frames'])
     cfg = OmegaConf.load(ENGINE / 'sam_body4d/configs/body4d.yaml')
     cfg.paths.ckpt_root = str(WEIGHTS / 'body')
+    from casual_exo2ego.common import progress, step
     if resources is None:
-        resources = inference.Resources('cuda:0')
-        resources.initialize()
-    frames = inference.read_frames(source, args.input_long_side, info)
-    masks, actual = inference.track(args, source, frames, cfg, resources)
+        with step('Track: loading SAM3'):
+            resources = inference.Resources('cuda:0')
+            resources.initialize()
+    with step('Track: reading frames'):
+        frames = inference.read_frames(source, args.input_long_side, info)
+    with step(f"Track: tracking {len(selection['people'])} people over {info['frames']} frames"):
+        masks, actual = inference.track(args, source, frames, cfg, resources)
     if len(actual['people']) != len(selection['people']):
         raise InputError('Person detections changed. Detect people again before generating.')
     for person in selection['people']:
@@ -237,13 +248,18 @@ def generate(folder, track, start, frames, seed, fov=DEFAULT_FOV, steps=DEMO_STE
     receipt = folder / 'tracking.json'
     if receipt.is_file() and read(receipt)['implementation'] == implementation():
         options['tracking_cache'] = folder
+    from casual_exo2ego.common import progress
+    progress(f'Generate: person {track}, start frame {start}, {frames or "longest"} frames, {steps} steps, seed {seed}')
     # Preserve the numerical pipeline, including fitting all tracks in their original order.
+    progress('Generate: phase 1/3, body reconstruction')
     prepare(folder / 'clip.mp4', folder / 'data', until='body', **options)
     actual = read(folder / 'data/clip/body/clip/people.json')
     verify_person(selection, actual, track)
+    progress('Generate: phase 2/3, scene, camera, render and condition caches')
     manifest = prepare(folder / 'clip.mp4', folder / 'data', **options)
     if read(manifest)['sample'] != 'clip/track_' + str(track):
         raise RuntimeError('Prepared conditioning does not belong to the selected person')
+    progress('Generate: phase 3/3, video generation')
     infer(manifest, folder / 'output', steps=steps, seed=seed, cpu_offload=cpu_offload)
 
 

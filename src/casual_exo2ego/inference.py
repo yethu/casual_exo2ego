@@ -11,7 +11,7 @@ import gc
 import time
 
 from .offload import add_cpu_offload_argument, resolve_cpu_offload
-from .common import RENDER_VIDEOS, REUSE_CLI_RESULTS, ROOT, WEIGHTS, read, write, sha, resolve, digest, model, code_identity, source_playback_timing, matches_identity, video_output_directory
+from .common import RENDER_VIDEOS, REUSE_CLI_RESULTS, ROOT, WEIGHTS, read, write, sha, resolve, digest, model, code_identity, source_playback_timing, matches_identity, video_output_directory, elapsed, progress, step, h3_checkpoint, h3_block_sizes, plan_block_swap
 
 def conditioning(item,root):
     import torch
@@ -123,6 +123,60 @@ def copy_render_videos(prepared, output, clip_name=None):
             from .camera_frustum import write_camera_frustum
             write_camera_frustum(video, output / 'camera_frustum.mp4', ego, exo)
 
+GiB = 1 << 30
+
+def gpu_memory(device):
+    import torch
+    free, total = torch.cuda.mem_get_info(device)
+    return (f'GPU memory: {torch.cuda.memory_allocated(device)/GiB:.2f} GiB allocated, '
+            f'{torch.cuda.max_memory_allocated(device)/GiB:.2f} GiB peak, '
+            f'{free/GiB:.2f} of {total/GiB:.2f} GiB free')
+
+def choose_blocks_to_swap(checkpoint, device):
+    """Stream as few H3 blocks as fit this GPU. Override with H3_BLOCKS_TO_SWAP."""
+    import os
+    import torch
+    block_bytes, other_bytes, num_blocks = h3_block_sizes(checkpoint)
+    if os.environ.get('H3_BLOCKS_TO_SWAP'):
+        swap = int(os.environ['H3_BLOCKS_TO_SWAP'])
+        progress(f'H3 offload: swapping {swap} of {num_blocks} blocks (H3_BLOCKS_TO_SWAP)')
+        return swap
+    total = torch.cuda.get_device_properties(device).total_memory
+    # DMD projections and the ego adapter stay on the GPU in bf16.
+    extra = model('dmd').stat().st_size + (WEIGHTS/'ego_adapter.safetensors').stat().st_size
+    # Activations, attention workspace and the CUDA context.
+    reserve = int(float(os.environ.get('H3_VRAM_RESERVE_GB', '4')) * GiB)
+    swap = plan_block_swap(total, block_bytes, other_bytes, num_blocks, extra, reserve)
+    progress(f'H3 offload: {total/GiB:.1f} GiB GPU, {block_bytes/GiB:.2f} GiB per block, '
+             f'{other_bytes/GiB:.2f} GiB outside blocks, {extra/GiB:.2f} GiB adapters, '
+             f'{reserve/GiB:.1f} GiB reserve -> swapping {swap} of {num_blocks} blocks, '
+             f'{num_blocks-swap} resident (override: H3_BLOCKS_TO_SWAP, H3_VRAM_RESERVE_GB)')
+    return swap
+
+def use_pinned_swap(checkpoint, blocks_to_swap):
+    """Pinned masters copy at ~13 GiB/s instead of ~3 GiB/s (measured by scripts/probe_two_gpu.py),
+    but lock blocks_to_swap x block size of RAM. Off with H3_PINNED_SWAP=0; skipped if RAM is short."""
+    import os
+    if os.environ.get('H3_PINNED_SWAP', '1') == '0':
+        progress('H3 offload: pinned swap off (H3_PINNED_SWAP=0); using staged pageable copies')
+        return False
+    block_bytes, _, _ = h3_block_sizes(checkpoint)
+    needed = blocks_to_swap * block_bytes
+    available = None
+    with open('/proc/meminfo') as handle:
+        for line in handle:
+            if line.startswith('MemAvailable:'):
+                available = int(line.split()[1]) * 1024
+    # Keep 6 GiB for the conditioning tensors, the VAE decoder and the rest of the system.
+    if available is None or available < needed + 6 * GiB:
+        shown = 'unknown' if available is None else f'{available/GiB:.1f} GiB'
+        progress(f'H3 offload: pinned swap needs {needed/GiB:.1f} GiB + 6 GiB spare RAM, available {shown}; '
+                 f'using staged pageable copies instead')
+        return False
+    progress(f'H3 offload: pinned swap on, locking {needed/GiB:.1f} GiB of RAM '
+             f'({available/GiB:.1f} GiB available; disable with H3_PINNED_SWAP=0)')
+    return True
+
 def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=None,video_only=False):
     import torch
     from safetensors.torch import load_file,save_file
@@ -147,6 +201,7 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
         raise ValueError('Text DMD must be zero or match RGB DMD for shared projection hooks')
     dmd_type = RGBTextDMD if text_dmd else RGBOnlyDMD
     cpu_offload = resolve_cpu_offload(cpu_offload, preset)
+    base_checkpoint, int8_convrot = h3_checkpoint()
     for role,p in item['paths'].items():
         if sha(resolve(root,p))!=item['sha256'][role]:raise ValueError(f'Conditioning changed: {role}')
     timing = playback_timing(item, root)
@@ -158,6 +213,9 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
         if not video_only:
             config=dict(preset,cpu_offload=cpu_offload,playback_timing=timing,seed=seed,model_evaluations=steps,reference_replay=replay,inputs=item['sha256'],
                 checkpoint_sha256=sha(WEIGHTS/'ego_adapter.safetensors'),implementation=code_identity())
+            if int8_convrot:
+                # bf16 runs keep their original identity.
+                config['transformer_quantization']='int8_convrot'
             identity=digest(config)
             receipt=output/'result.json'
             config_path=output/'config.json'
@@ -174,7 +232,11 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
         device=torch.device('cuda:0');torch.set_num_threads(4)
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=True
         torch.backends.cudnn.benchmark=False
-        batch=conditioning(item,root);draws=None
+        progress(f"Inference: {item['name']}, {item['frames']} frames, {steps} steps, seed {seed}, "
+                 f"CPU offload {'on' if cpu_offload else 'off'}")
+        with step('Inference: loading conditioning caches'):
+            batch=conditioning(item,root)
+        draws=None
         if replay:
             if seed!=42 or steps!=50:raise ValueError('Reference replay requires seed 42 and 50 steps')
             reference = root if (root/'randomness.json').is_file() else ROOT/'reference'/item['name']
@@ -190,18 +252,22 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
             sigmas,timesteps=shifted_flow_schedule(steps+1,preset['shift'],device)
         began=time.monotonic()
         with torch.no_grad():
-            print(f'Loading H3 base, task adapters, and DMD (RGB {rgb_dmd}, text {text_dmd}, '
-                  f'refiner {preset["token_refiner_dmd_multiplier"]})', flush=True)
+            progress(f'Loading H3 base, task adapters, and DMD (RGB {rgb_dmd}, text {text_dmd}, '
+                     f'refiner {preset["token_refiner_dmd_multiplier"]})')
+            loading_began=time.monotonic()
             load_options = dict(loading_device=device)
             if cpu_offload:
-                blocks_to_swap = 26
+                blocks_to_swap = choose_blocks_to_swap(base_checkpoint, device)
                 load_options = dict(loading_device='cpu', target_device=device, blocks_to_swap=blocks_to_swap,
                                     block_swap_h2d_only=True)
-            transformer = load_transformer(model('base'), mode='ref2va', attention_mode='torch', **load_options)
+            with step(f'Inference: loading H3 transformer {base_checkpoint.name}'):
+                transformer = load_transformer(base_checkpoint, mode='ref2va', attention_mode='torch',
+                                               int8_convrot=int8_convrot, **load_options)
             transformer.requires_grad_(False).eval()
             if cpu_offload:
                 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
-                swap = BlockSwapConfig(device=device, supports_backward=False, h2d_only=True, ring_size=2)
+                swap = BlockSwapConfig(device=device, supports_backward=False, h2d_only=True, ring_size=2,
+                                       use_pinned_memory=use_pinned_swap(base_checkpoint, blocks_to_swap))
                 transformer.enable_block_swap(blocks_to_swap, swap)
                 transformer.move_to_device_except_swap_blocks(device)
                 transformer.switch_block_swap_for_inference()
@@ -209,6 +275,7 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
             transformer.enable_rgb_control_window(
                 preset['rgb_control_window_radius'], backend=preset['attention_backend'],
             )
+            progress('Inference: loading DMD and ego-view adapter weights')
             dmd_weights = load_file(str(model('dmd')))
             if preset['token_refiner_dmd_multiplier']:
                 dmd_weights = merge_refiner_dmd(transformer, dmd_weights, preset['token_refiner_dmd_multiplier'], device)
@@ -222,27 +289,45 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
             del dmd_weights
             backend=_NativeTrainingBackend(transformer,mode='ref2va');backend.body_token_mode=backend.lattice_token_mode='aligned'
             stepper=DataWardStepper('euler')
+            progress(f'Inference: models ready in {elapsed(time.monotonic()-loading_began)}; denoising {len(timesteps)} steps')
+            progress(gpu_memory(device))
+            denoise_began=time.monotonic()
             for index,timestep in enumerate(timesteps):
                 with torch.random.fork_rng(devices=[0]),replay_draws(draws):
                     torch.manual_seed(seed+1)
                     prepared=backend._prepare_training_forward(transformer,batch,video.to(torch.bfloat16),None,timestep.reshape(1),timestep.reshape(1))
                 if prepared.kwargs['audio_indices'].numel():raise ValueError('Unexpected audio tokens')
+                if index==0:progress(f"H3 sequence: {prepared.kwargs['position_ids'].shape[0]} tokens")
                 with dmd.route(prepared.kwargs) as routed,torch.autocast('cuda',dtype=torch.bfloat16):
                     prediction=prepared.decode(transformer(**routed)).video
                 video=stepper(video,prediction,timestep,sigmas[index],sigmas[index+1])
                 if not torch.isfinite(video).all():raise ValueError(f'Nonfinite latent at step {index+1}')
-                print(f'Denoising {index+1}/{len(timesteps)} ({time.monotonic()-began:.1f}s)',flush=True)
+                done=index+1;spent=time.monotonic()-denoise_began
+                progress(f'Denoising {done}/{len(timesteps)}: {spent/done:.1f}s/step, '
+                         f'{elapsed(spent)} elapsed, about {elapsed(spent/done*(len(timesteps)-done))} left')
+                if done==1:progress(gpu_memory(device))
             if not video_only:
                 save_file({'latents':video.cpu().contiguous()},str(staged/'generated.safetensors'))
-            del backend,network,transformer,prepared,prediction,dmd,routed
-            gc.collect();torch.cuda.empty_cache()
-            decoder=load_video_vae_decoder(model('vae'),device).to(device).requires_grad_(False).eval()
-            pixels=decoder.decode(video)
+            # `del` alone left ~9.5 GiB allocated: hooks or the block-swap offloader
+            # keep the modules reachable. Drop their GPU storage explicitly instead.
+            dmd.close();dmd.projections.clear()
+            offloader=getattr(transformer,'offloader',None)
+            if hasattr(offloader,'close'):offloader.close()
+            elif hasattr(getattr(offloader,'copier',None),'close'):offloader.copier.close()
+            network.to('meta');transformer.to('meta')
+            del backend,network,transformer,prepared,prediction,dmd,routed,offloader
+            gc.collect();torch.cuda.synchronize(device);torch.cuda.empty_cache()
+            progress('Before VAE decode, '+gpu_memory(device))
+            with step('Inference: loading VAE decoder'):
+                decoder=load_video_vae_decoder(model('vae'),device).to(device).requires_grad_(False).eval()
+            with step('Inference: decoding latents to frames'):
+                pixels=decoder.decode(video)
             frames=(pixels[0].permute(1,2,3,0).cpu().numpy()*255).clip(0,255).round().astype('uint8')
         if len(frames)!=item['frames']:raise ValueError(f'Decoded {len(frames)} frames, expected {item["frames"]}')
         expected_hw=tuple(int(n)*16 for n in item['output_shape'][-2:])
         if frames.shape[1:3]!=expected_hw:raise ValueError('Decoded resolution differs from the conditioning')
-        output_fps = write_generated_video(staged/'generated.mp4', frames, timing)
+        with step(f'Inference: writing {len(frames)}-frame video'):
+            output_fps = write_generated_video(staged/'generated.mp4', frames, timing)
         if video_only:
             (staged/'generated.mp4').replace(output/'generated.mp4')
             return

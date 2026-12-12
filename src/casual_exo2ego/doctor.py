@@ -1,4 +1,4 @@
-from .common import ROOT,WEIGHTS,read,write,model
+from .common import ROOT,WEIGHTS,read,write,model,qwen_checkpoint,h3_checkpoint
 import importlib
 import importlib.metadata
 import sys
@@ -30,8 +30,10 @@ def main():
     report=dict(python=sys.version,packages={},checks={})
     for mod in ['torch','cv2','numba','scipy','smplx','pytorch3d','av','transformers']:
         m=importlib.import_module(mod);report['packages'][mod]=getattr(m,'__version__','available')
-    for role in ('base','vae','dmd','qwen'):
+    for role in ('vae','dmd'):
         if not model(role).is_file():raise FileNotFoundError(model(role))
+    report['h3']=h3_checkpoint()[0].name
+    report['qwen']=qwen_checkpoint()[0].name
     for p in [WEIGHTS/'ego_adapter.safetensors',WEIGHTS/'body-models/smplx/SMPLX_NEUTRAL.npz',WEIGHTS/'body/sam3/sam3.pt',WEIGHTS/'body/sam-3d-body-dinov3/model.ckpt',WEIGHTS/'body/moge-2-vitl-normal/model.pt',WEIGHTS/'pi3x/model.safetensors']:
         if not p.is_file():raise FileNotFoundError(p)
     if not torch.cuda.is_available():raise RuntimeError('A CUDA GPU is required')

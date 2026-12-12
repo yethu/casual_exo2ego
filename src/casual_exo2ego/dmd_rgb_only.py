@@ -52,9 +52,11 @@ class RGBOnlyDMD:
             modulation = bool(re.fullmatch(r"(?:blocks\.\d+|final_layer)\.adaln_proj\.linear", path))
             if not modulation and not re.fullmatch(r"blocks\.\d+\.(?:attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))", path):
                 raise ValueError(f"Unsupported RGB-only DMD projection: {path}")
+            # INT8 ConvRot layers store int8 weights; keep the adapter in bf16 there.
+            dtype = torch.bfloat16 if module.weight.dtype is torch.int8 else module.weight.dtype
             self.projections[path] = dict(module=module,
-                                          down=down.to(device=device, dtype=module.weight.dtype),
-                                          up=up.to(device=device, dtype=module.weight.dtype),
+                                          down=down.to(device=device, dtype=dtype),
+                                          up=up.to(device=device, dtype=dtype),
                                           scale=float(alpha) / down.shape[0], bias=None, modulation=modulation)
         if consumed != set(converted):
             raise ValueError(f"Unconsumed DMD tensors: {sorted(set(converted) - consumed)}")
