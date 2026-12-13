@@ -173,11 +173,25 @@ def render(folder):
     points,depth,confidence=(np.load(pf/f'{key}.npy',mmap_mode='r') for key in ('points','depth','confidence'))
     total,sh,sw=depth.shape;rgb=decode_rgb(folder/'source.mp4',total,sh,sw)
     body_K=resize_intrinsics(bc['intrinsics'],bc['image_hw'],(sh,sw))
+    # A still photo looped into a clip still gets a fresh estimate per frame (points, body,
+    # head camera), so the conditioning shakes. When the window's frames are identical, render
+    # every frame from the first one so all three conditioning videos are static too.
+    window=rgb[start:start+n].astype(np.int16)
+    static=n>1 and float(np.abs(window-window[:1]).mean(axis=(1,2,3)).max())<1.0
+    if static:
+        if not bd['observed'][start] and bd['observed'][start:start+n].any():
+            raise ValueError('Static clip: the person is not detected in the first frame')
+        poses=poses.copy();c2b=c2b.copy();b2c=b2c.copy()
+        bd=dict(bd,observed=bd['observed'].copy());bd['observed'][start:start+n]=bd['observed'][start]
+        poses[start:start+n]=poses[start];c2b[start:start+n]=c2b[start];b2c[start:start+n]=b2c[start]
+        relative=world_to_lattice@poses[start:start+n];relative[0]=np.eye(4)
+        progress('Render: source frames are identical; using frame 1 for every frame (static clip)')
     masks=np.zeros((n,2,height,(width+7)//8),np.uint8);counts=np.zeros((n,2),np.int64)
     magenta=(255.,0.,255.)
     with torch.inference_mode(),ExitStack() as stack:
         writers={r:stack.enter_context(video_writer(output/(r+'.mp4'),hw,fps,faststart=True)) for r in ('prior','body4d','lattice')}
         for j,i in enumerate(range(start,start+n)):
+            i=start if static else i
             body_image=np.full((*hw,3),255,np.uint8)
             if bd['observed'][i]:
                 body_rgb,alpha=body_renderer.render(bd['vertices'][i],b2c[i],assets)
