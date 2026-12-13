@@ -31,17 +31,17 @@ SOURCES = {
         ("config.json", "pi3x"),
         ("model.safetensors", "pi3x"),
     ]),
-    # "Comfy-Org/MiniMax-H3": ("4b53a35191437de05370da548e59aeabe2a5a09a", [
-    #     ("diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors", "h3"),
-    #     ("vae/minimax_h3_video_vae_fp16.safetensors", "h3"),
-    #     ("text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors", "h3"),
-    # ]),
+    "Comfy-Org/MiniMax-H3": ("4b53a35191437de05370da548e59aeabe2a5a09a", [
+        ("diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors", "h3"),
+        ("vae/minimax_h3_video_vae_fp16.safetensors", "h3"),
+        ("text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors", "h3"),
+    ]),
     "drbaph/MiniMax-H3-Turbo-Lora-ComfyUI": ("bb2bc497cbaca89dadd0bcf1856eed4f8275be20", [
         ("experimental/minimax_h3_dmd_ref2va_8step_turbo_pruned.safetensors", "h3"),
     ]),
-    # "MLShih/casual_exo2ego": ("9d7559ad2d4602970e6461a432d93b2cce56b49b", [
-    #     ("weights/ego_adapter.safetensors", ""),
-    # ]),
+    "MLShih/casual_exo2ego": ("9d7559ad2d4602970e6461a432d93b2cce56b49b", [
+        ("weights/ego_adapter.safetensors", ""),
+    ]),
 }
 
 
