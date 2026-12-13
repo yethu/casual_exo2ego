@@ -22,6 +22,8 @@ __pycache__/
 .cache/
 *.tmp
 
+.venv
+
 # Upstream dataset, evaluation, and training scripts kept only in local checkouts.
 /third_party/engine/sam_body4d/models/sam3/scripts/
 /third_party/engine/sam_body4d/models/sam_3d_body/data/scripts/

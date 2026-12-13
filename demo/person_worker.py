@@ -16,6 +16,7 @@ from settings import DEMO_MAX_STEPS, DEMO_MIN_STEPS, DEMO_OUTPUT_SIZE, DEMO_STEP
 
 # Demo upload policy only; the standalone inference pipeline keeps its own defaults.
 DEMO_MAX_LONG_SIDE = 1920
+DEMO_MIN_FRAMES = 5
 DEMO_MAX_FRAMES = 100
 DEMO_MAX_OUTPUT_FRAMES = 5 + 17 * ((DEMO_MAX_FRAMES - 5) // 17)
 
@@ -25,8 +26,8 @@ class InputError(ValueError):
 
 
 def check_video(info):
-    if not 22 <= info['frames'] <= DEMO_MAX_FRAMES:
-        raise InputError(f'Use a clip with 22–{DEMO_MAX_FRAMES} frames.')
+    if not DEMO_MIN_FRAMES <= info['frames'] <= DEMO_MAX_FRAMES:
+        raise InputError(f'Use a clip with {DEMO_MIN_FRAMES}–{DEMO_MAX_FRAMES} frames.')
     if min(info['width'], info['height']) < 64:
         raise InputError('Use a video at least 64 pixels wide and tall.')
 

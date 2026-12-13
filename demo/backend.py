@@ -12,12 +12,12 @@ from casual_exo2ego.common import read, video_output_directory
 from casual_exo2ego.offload import cpu_offload_args
 from casual_exo2ego.resolution import output_dimensions
 from settings import DEMO_MAX_STEPS, DEMO_MIN_STEPS, DEMO_OUTPUT_SIZE, DEMO_STEPS, DEFAULT_FOV
-from person_worker import DEMO_MAX_FRAMES, DEMO_MAX_OUTPUT_FRAMES
+from person_worker import DEMO_MAX_FRAMES, DEMO_MAX_OUTPUT_FRAMES, DEMO_MIN_FRAMES
 from sam_session import Worker, Workers
 
 
 EXAMPLES = ("horsejump-high", "parkour", "dog-control")
-WINDOWS = tuple(range(22, DEMO_MAX_OUTPUT_FRAMES + 1, 17))
+WINDOWS = tuple(range(DEMO_MIN_FRAMES, DEMO_MAX_OUTPUT_FRAMES + 1, 17))
 
 
 def file_sha(path):

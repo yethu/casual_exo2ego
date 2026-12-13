@@ -132,8 +132,26 @@ def gpu_memory(device):
             f'{torch.cuda.max_memory_allocated(device)/GiB:.2f} GiB peak, '
             f'{free/GiB:.2f} of {total/GiB:.2f} GiB free')
 
-def choose_blocks_to_swap(checkpoint, device):
-    """Stream as few H3 blocks as fit this GPU. Override with H3_BLOCKS_TO_SWAP."""
+def estimate_h3_tokens(item, batch):
+    """Packed H3 sequence length from the conditioning, before the transformer is loaded:
+    target video + prior/exo reference rows + body + lattice + text tokens (2x2 spatial patches)."""
+    def video_tokens(shape):
+        frames, height, width = shape[-3:]
+        return int(frames) * (int(height) // 2) * (int(width) // 2)
+    tokens = video_tokens(item['output_shape'])
+    tokens += int(batch['mmh3_reference_video_rows'][0].shape[0])
+    tokens += video_tokens(batch['mmh3_body_latents'][0].shape) + video_tokens(batch['mmh3_lattice_latents'][0].shape)
+    tokens += int(batch['mmh3_token_tags'][0].numel())
+    return tokens
+
+# Measured with scripts/probe_two_gpu.py on one int8 block (bf16, Triton int8 path):
+# 1.70-2.05e-4 GiB of activations per token. Rounded up to cover DMD and adapter hooks.
+ACTIVATION_GIB_PER_TOKEN = 2.2e-4
+BASE_RESERVE_GIB = 2.0  # CUDA context, cuBLAS/Triton workspaces, full-sequence tensors
+
+def choose_blocks_to_swap(checkpoint, device, tokens, attention_backend):
+    """Stream as few H3 blocks as fit this GPU at this sequence length.
+    Overrides: H3_BLOCKS_TO_SWAP (block count), H3_VRAM_RESERVE_GB (fixed reserve)."""
     import os
     import torch
     block_bytes, other_bytes, num_blocks = h3_block_sizes(checkpoint)
@@ -141,16 +159,32 @@ def choose_blocks_to_swap(checkpoint, device):
         swap = int(os.environ['H3_BLOCKS_TO_SWAP'])
         progress(f'H3 offload: swapping {swap} of {num_blocks} blocks (H3_BLOCKS_TO_SWAP)')
         return swap
-    total = torch.cuda.get_device_properties(device).total_memory
+    # Plan against what is actually free: other programs (desktop, browser) can hold
+    # gigabytes of this GPU. A run on 05:11 OOMed with ~2.1 GiB held by other processes.
+    free, capacity = torch.cuda.mem_get_info(device)
+    total = free + torch.cuda.memory_reserved(device)
+    if capacity - total > 0.25 * GiB:
+        progress(f'H3 offload: {(capacity-total)/GiB:.1f} GiB of this GPU is used by other programs; '
+                 f'planning with {total/GiB:.1f} GiB')
     # DMD projections and the ego adapter stay on the GPU in bf16.
     extra = model('dmd').stat().st_size + (WEIGHTS/'ego_adapter.safetensors').stat().st_size
-    # Activations, attention workspace and the CUDA context.
-    reserve = int(float(os.environ.get('H3_VRAM_RESERVE_GB', '4')) * GiB)
+    if os.environ.get('H3_VRAM_RESERVE_GB'):
+        reserve = int(float(os.environ['H3_VRAM_RESERVE_GB']) * GiB)
+        how = 'H3_VRAM_RESERVE_GB'
+    else:
+        # The sdpa backend materializes a dense token x token bool mask; flex uses a block mask.
+        mask = tokens * tokens if attention_backend == 'sdpa' else 0
+        reserve = int((BASE_RESERVE_GIB + ACTIVATION_GIB_PER_TOKEN * tokens) * GiB) + mask
+        how = f'~{tokens} tokens'
     swap = plan_block_swap(total, block_bytes, other_bytes, num_blocks, extra, reserve)
     progress(f'H3 offload: {total/GiB:.1f} GiB GPU, {block_bytes/GiB:.2f} GiB per block, '
              f'{other_bytes/GiB:.2f} GiB outside blocks, {extra/GiB:.2f} GiB adapters, '
-             f'{reserve/GiB:.1f} GiB reserve -> swapping {swap} of {num_blocks} blocks, '
+             f'{reserve/GiB:.1f} GiB reserve ({how}) -> swapping {swap} of {num_blocks} blocks, '
              f'{num_blocks-swap} resident (override: H3_BLOCKS_TO_SWAP, H3_VRAM_RESERVE_GB)')
+    fixed = other_bytes + extra + reserve + (num_blocks - swap + 2) * block_bytes
+    if fixed > total:
+        progress(f'H3 offload WARNING: even with {swap} blocks swapped this needs about {fixed/GiB:.1f} GiB '
+                 f'of {total/GiB:.1f} GiB; expect out-of-memory. Use fewer frames or a smaller output size.')
     return swap
 
 def use_pinned_swap(checkpoint, blocks_to_swap):
@@ -236,6 +270,8 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
                  f"CPU offload {'on' if cpu_offload else 'off'}")
         with step('Inference: loading conditioning caches'):
             batch=conditioning(item,root)
+        estimated_tokens=estimate_h3_tokens(item,batch)
+        progress(f'H3 sequence estimate: {estimated_tokens} tokens')
         draws=None
         if replay:
             if seed!=42 or steps!=50:raise ValueError('Reference replay requires seed 42 and 50 steps')
@@ -257,7 +293,8 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
             loading_began=time.monotonic()
             load_options = dict(loading_device=device)
             if cpu_offload:
-                blocks_to_swap = choose_blocks_to_swap(base_checkpoint, device)
+                blocks_to_swap = choose_blocks_to_swap(base_checkpoint, device, estimated_tokens,
+                                                       preset['attention_backend'])
                 load_options = dict(loading_device='cpu', target_device=device, blocks_to_swap=blocks_to_swap,
                                     block_swap_h2d_only=True)
             with step(f'Inference: loading H3 transformer {base_checkpoint.name}'):
@@ -297,7 +334,8 @@ def generate(manifest,output_root,steps=50,seed=42,replay=False,*,cpu_offload=No
                     torch.manual_seed(seed+1)
                     prepared=backend._prepare_training_forward(transformer,batch,video.to(torch.bfloat16),None,timestep.reshape(1),timestep.reshape(1))
                 if prepared.kwargs['audio_indices'].numel():raise ValueError('Unexpected audio tokens')
-                if index==0:progress(f"H3 sequence: {prepared.kwargs['position_ids'].shape[0]} tokens")
+                if index==0:progress(f"H3 sequence: {prepared.kwargs['position_ids'].shape[0]} tokens "
+                                     f"(estimate was {estimated_tokens})")
                 with dmd.route(prepared.kwargs) as routed,torch.autocast('cuda',dtype=torch.bfloat16):
                     prediction=prepared.decode(transformer(**routed)).video
                 video=stepper(video,prediction,timestep,sigmas[index],sigmas[index+1])

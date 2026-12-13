@@ -79,6 +79,10 @@ def camera(folder):
     from EgoX.datasets.davis.diagnostics.review_body_support_trial import combine
     c=read(folder/'sample.json');output=folder/'camera';output.mkdir(exist_ok=True)
     args=run.parse_args(['--no-preview']);args.body_root=folder/'body';args.pi3x_root=folder/'scene'
+    if c['source']['frames'] < 22:
+        # Very short uploads (e.g. a photo repeated as a 5-frame clip): the default needs
+        # 5 frames agreeing on the person's scale, so one bad frame would fail the clip.
+        args.min_scale_frames = min(args.min_scale_frames, 3)
     args.body_model=WEIGHTS/'body-models/smplx/SMPLX_NEUTRAL.npz'
     with step('Camera: loading body and scene results'):
         head=HeadModel(args.body_model)

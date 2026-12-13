@@ -7,7 +7,7 @@
   "extra_cfg": false,
   "audio_tokens": false,
   "rgb_control_window_radius": 1,
-  "attention_backend": "sdpa",
+  "attention_backend": "flex",
   "precision": "bfloat16",
   "output_size_wh": [
     640,

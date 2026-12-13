@@ -121,7 +121,7 @@ class DemoTests(unittest.TestCase):
         with patch.object(self.backend, '_detect_worker', side_effect=detect):
             token, image, choices, windows = self.backend.detect_people(source)
         self.assertEqual(choices, [('Person 1', '1'), ('Person 2', '2')])
-        self.assertEqual(windows, [22, 39, 56])
+        self.assertEqual(windows, [5, 22, 39, 56])
         return token, source
 
     def test_click_and_dropdown_select_same_nondefault_person(self):
@@ -140,8 +140,8 @@ class DemoTests(unittest.TestCase):
 
     def test_auto_window_keeps_the_longest_valid_remaining_clip(self):
         from casual_exo2ego.pipeline import choose_window
-        for total in range(22, 101):
-            for start in range(total - 21):
+        for total in range(5, 101):
+            for start in range(total - 4):
                 frames = frame_windows(total, start)[-1]
                 self.assertEqual((frames - 5) % 17, 0)
                 self.assertLessEqual(start + frames, total)
@@ -152,7 +152,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(choose_window(150, 0, None), 107)
         with self.assertRaises(ValueError):
             choose_window(150, 0, 141)
-        for start in (-1, 79, 1.5, None):
+        for start in (-1, 96, 1.5, None):
             with self.assertRaises(ValueError):
                 frame_windows(100, start)
 
@@ -334,9 +334,10 @@ class DemoTests(unittest.TestCase):
 
     def test_video_limits_fail_before_loading_models(self):
         for fps in (12, 24, 30000 / 1001, 30, 60):
+            check_video(dict(fps=fps, frames=5, width=640, height=480))
             check_video(dict(fps=fps, frames=22, width=640, height=480))
             check_video(dict(fps=fps, frames=100, width=3840, height=2160))
-        for invalid in [dict(fps=24, frames=21, width=640, height=480),
+        for invalid in [dict(fps=24, frames=4, width=640, height=480),
                         dict(fps=30, frames=101, width=640, height=480),
                         dict(fps=30, frames=22, width=640, height=32)]:
             with self.assertRaises(InputError):

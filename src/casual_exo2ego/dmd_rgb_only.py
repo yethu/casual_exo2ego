@@ -99,8 +99,10 @@ class RGBOnlyDMD:
             if projection["modulation"]:
                 updated = (output[start:end] + self.multiplier * delta).to(output.dtype)
                 return torch.cat((output[:start], updated, output[end:]), dim=0)
-            updated = (output.index_select(-2, rgb_indices) + self.multiplier * delta).to(output.dtype)
-            return output.index_copy(-2, rgb_indices, updated)
+            # In place: the out-of-place gather + add + index_copy held two extra full-size copies
+            # of the projection output (0.7 GB each for fc1 at 24k tokens). Same bf16 addition.
+            # Inference-only (no autograd through the hook), so mutating the fresh output is safe.
+            return output.index_add_(-2, rgb_indices, (self.multiplier * delta).to(output.dtype))
         return forward
 
     @contextmanager

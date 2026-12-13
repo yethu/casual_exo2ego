@@ -20,12 +20,15 @@ from EgoX.datasets.davis.video import probe
 
 STAGES = ('body', 'scene', 'camera', 'render', 'vae', 'qwen', 'validate')
 
+# 17n + 5 frames with n = 0: the shortest H3 video, 2 latent frames (22 frames is 7).
+MIN_FRAMES = 5
+
 def choose_window(total, start, frames, *, max_frames=107):
     if start < 0: raise ValueError('Start frame must be nonnegative')
-    if max_frames < 22 or (max_frames-5)%17: raise ValueError('Frame limit must have the form 17n + 5')
+    if max_frames < MIN_FRAMES or (max_frames-5)%17: raise ValueError('Frame limit must have the form 17n + 5')
     frames = frames if frames is not None else min(max_frames,5+17*((total-start-5)//17))
-    if frames not in range(22,max_frames+1,17) or start+frames > total:
-        raise ValueError(f'Window must fit the source and contain 17n + 5 frames, from 22 to {max_frames}')
+    if frames not in range(MIN_FRAMES,max_frames+1,17) or start+frames > total:
+        raise ValueError(f'Window must fit the source and contain 17n + 5 frames, from {MIN_FRAMES} to {max_frames}')
     return frames
 
 @contextmanager

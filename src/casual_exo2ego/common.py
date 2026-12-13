@@ -145,7 +145,8 @@ def h3_block_sizes(path):
 
 def plan_block_swap(total_vram, block_bytes, other_bytes, num_blocks, extra_bytes, reserve_bytes):
     """Blocks to stream from RAM so resident weights + extras + reserve fit in VRAM."""
-    budget = total_vram - other_bytes - extra_bytes - reserve_bytes
+    # The streaming ring holds two more blocks on the GPU besides the resident ones.
+    budget = total_vram - other_bytes - extra_bytes - reserve_bytes - 2 * block_bytes
     resident = max(0, budget // block_bytes)
     # The whole-block ring keeps at least two blocks resident.
     return int(min(num_blocks - 2, max(1, num_blocks - resident)))

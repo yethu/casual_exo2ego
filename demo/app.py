@@ -9,7 +9,7 @@ from casual_exo2ego.offload import add_cpu_offload_argument, resolve_cpu_offload
 from casual_exo2ego.resolution import MAX_PIXELS, MIN_SIDE, SIZE_STEP, VALID_SIZES
 from backend import DemoBackend, frame_windows
 from settings import DEMO_MAX_STEPS, DEMO_MIN_STEPS, DEMO_OUTPUT_SIZE, DEMO_STEPS
-from person_worker import DEMO_MAX_FRAMES, browser_preview
+from person_worker import DEMO_MAX_FRAMES, DEMO_MIN_FRAMES, browser_preview
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ def build_app(backend, *, cpu_offload=None):
         backend.discard_upload(token)
         return (None, None, gr.Dropdown(choices=[], value=None), gr.Button(interactive=not backend.preview_only),
                 None, gr.Dropdown(choices=[], value=None, interactive=False),
-                gr.Number(value=0, interactive=False, maximum=DEMO_MAX_FRAMES - 22))
+                gr.Number(value=0, interactive=False, maximum=DEMO_MAX_FRAMES - DEMO_MIN_FRAMES))
 
     def detect(video, token, preview, request: gr.Request):
         token, image, choices, windows = checked(backend.detect_people, original_video(video, preview), token, request.session_hash)
@@ -54,7 +54,7 @@ def build_app(backend, *, cpu_offload=None):
         return (token, image, gr.Dropdown(choices=choices, value=person),
                 gr.Dropdown(choices=windows, value=windows[-1], interactive=True),
                 gr.Button(interactive=person is not None and not backend.preview_only), None,
-                gr.Number(value=0, maximum=selection['source']['frames'] - 22, interactive=True))
+                gr.Number(value=0, maximum=selection['source']['frames'] - DEMO_MIN_FRAMES, interactive=True))
 
     def update_window(token, start):
         if not token:
@@ -102,14 +102,14 @@ def build_app(backend, *, cpu_offload=None):
                     example_labels=list(backend.example_videos), label='Example videos',
                     cache_examples=False, preload=False)
         upload = gr.UploadButton('Upload your own MP4', file_types=['.mp4'], interactive=not backend.preview_only)
-        gr.Markdown(f'Upload an MP4 with 22–{DEMO_MAX_FRAMES} frames, up to 100 MB. Any frame rate is supported.')
+        gr.Markdown(f'Upload an MP4 with {DEMO_MIN_FRAMES}–{DEMO_MAX_FRAMES} frames, up to 100 MB. Any frame rate is supported.')
         with gr.Accordion('Choose a person and frame range', open=True):
             detect_button = gr.Button('Detect people', interactive=not backend.preview_only)
             with gr.Row():
                 frame = gr.Image(label='Click a person', type='filepath', interactive=False, elem_id='person-preview')
                 person = gr.Dropdown(choices=[], value=None, label='Person', elem_id='person-choice')
             with gr.Row():
-                start = gr.Number(value=0, precision=0, minimum=0, maximum=DEMO_MAX_FRAMES - 22, interactive=False,
+                start = gr.Number(value=0, precision=0, minimum=0, maximum=DEMO_MAX_FRAMES - DEMO_MIN_FRAMES, interactive=False,
                                   label='Start frame (0-based)')
                 frames = gr.Dropdown(choices=[], value=None, label='Output frames', interactive=False)
         with gr.Accordion('Generation settings', open=True):
